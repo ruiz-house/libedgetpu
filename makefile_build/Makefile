@@ -13,6 +13,25 @@ MKDIR = if [ ! -d $(dir $@) ]; then mkdir -p $(dir $@); fi
 CC=gcc
 CXX=g++
 FLATC=flatc
+ABSL_PACKAGES := absl_flags absl_flags_reflection absl_flat_hash_map absl_str_format
+
+ifneq ($(strip $(LITERT_ROOT)),)
+TFROOT := $(abspath $(LITERT_ROOT))
+TFLITE_ROOT := $(TFROOT)/tflite
+LITERT_GENERATED := $(BUILDDIR)/litert-generated
+LITERT_SCHEMA_HEADER := $(LITERT_GENERATED)/tflite/converter/schema/schema_generated.h
+LITERT_COMPAT := $(BUILDDIR)/litert-compat/tensorflow/lite
+LITERT_INCLUDES := $(LITERT_GENERATED) $(BUILDDIR)/litert-compat
+LITERT_CHECK := check-litert-compat
+LIBEDGETPU_CSRCS :=
+LIBEDGETPU_SUPPORT_CCSRCS := \
+	$(TFLITE_ROOT)/core/c/common.cc \
+	$(TFLITE_ROOT)/core/c/operator.cc \
+	$(TFLITE_ROOT)/array.cc
+else
+TFLITE_ROOT := $(TFROOT)/tensorflow/lite
+LIBEDGETPU_CSRCS := $(TFLITE_ROOT)/c/common.c
+endif
 
 LIBEDGETPU_CFLAGS := \
 	-fPIC \
@@ -22,24 +41,18 @@ LIBEDGETPU_CFLAGS := \
 LIBEDGETPU_CXXFLAGS := \
 	-fPIC \
 	-Wall \
-	-std=c++14 \
+	-std=c++17 \
+	$(shell pkg-config --cflags $(ABSL_PACKAGES)) \
 	-DDARWINN_PORT_DEFAULT
 
 LIBEDGETPU_LDFLAGS := \
 	-Wl,-Map=$(BUILDDIR)/output.map \
 	-shared \
+	-Wl,-z,defs \
 	-Wl,--soname,libedgetpu.so.1 \
 	-Wl,--version-script=$(BUILDROOT)/tflite/public/libedgetpu.lds \
-	-fuse-ld=gold \
 	-lflatbuffers \
-	-labsl_flags \
-	-labsl_flags_internal \
-	-labsl_flags_reflection \
-	-labsl_flags_marshalling \
-	-labsl_hash \
-	-labsl_hashtablez_sampler \
-	-labsl_raw_hash_set \
-	-labsl_str_format_internal \
+	$(shell pkg-config --libs $(ABSL_PACKAGES)) \
 	-lusb-1.0
 
 LIBEDGETPU_FLATC_SRCS := \
@@ -53,13 +66,13 @@ LIBEDGETPU_FW_SRCS := \
 LIBEDGETPU_FW_OUTPUT := $(call TOBUILDDIR, $(BUILDROOT)/driver/usb/usb_latest_firmware.h)
 
 LIBEDGETPU_INCLUDES := \
+	$(LITERT_INCLUDES) \
 	$(BUILDROOT) \
 	$(TFROOT) \
 	$(BUILDDIR) \
 	$(BUILDDIR)/$(BUILDROOT)
 LIBEDGETPU_INCLUDES := $(addprefix -I,$(LIBEDGETPU_INCLUDES))
 
-LIBEDGETPU_CSRCS := $(TFROOT)/tensorflow/lite/c/common.c
 LIBEDGETPU_COBJS := $(call TOBUILDDIR,$(patsubst %.c,%.o,$(LIBEDGETPU_CSRCS)))
 
 LIBEDGETPU_CCSRCS := \
@@ -140,7 +153,8 @@ LIBEDGETPU_CCSRCS := \
 	$(BUILDROOT)/tflite/edgetpu_c.cc \
 	$(BUILDROOT)/tflite/edgetpu_delegate_for_custom_op.cc \
 	$(BUILDROOT)/tflite/edgetpu_delegate_for_custom_op_tflite_plugin.cc \
-	$(TFROOT)/tensorflow/lite/util.cc
+	$(LIBEDGETPU_SUPPORT_CCSRCS) \
+	$(TFLITE_ROOT)/util.cc
 LIBEDGETPU_CCOBJS := $(call TOBUILDDIR,$(patsubst %.cc,%.o,$(LIBEDGETPU_CCSRCS)))
 
 # In order to support direct and throttled mode - we need to compile two files
@@ -155,7 +169,7 @@ LIBEDGETPU_STD_CCSRCS := \
 	$(BUILDROOT)/tflite/edgetpu_manager_direct.cc
 LIBEDGETPU_STD_CCOBJS := $(call TOBUILDDIR,$(patsubst %.cc,%-throttled.o,$(LIBEDGETPU_STD_CCSRCS)))
 
-.PHONY: libedgetpu
+.PHONY: all clean firmware libedgetpu libedgetpu-throttled
 
 all: libedgetpu libedgetpu-throttled
 
@@ -166,7 +180,24 @@ $(LIBEDGETPU_FLATC_OBJS) : $(BUILDDIR)/%_generated.h: %.fbs
 	@$(MKDIR)
 	@$(FLATC) --cpp --gen-object-api --force-empty --gen-mutable -o $(dir $@) $<
 
-firmware:
+ifneq ($(strip $(LITERT_ROOT)),)
+$(LITERT_SCHEMA_HEADER): $(TFLITE_ROOT)/converter/schema/schema.fbs
+	@$(MKDIR)
+	@$(FLATC) --cpp --gen-object-api --no-union-value-namespacing -o $(dir $@) $<
+
+$(LITERT_COMPAT):
+	@mkdir -p $(dir $@)
+	@ln -s $(TFLITE_ROOT) $@
+
+.PHONY: check-litert-compat
+check-litert-compat: $(LITERT_COMPAT)
+	@test "$$(readlink "$(LITERT_COMPAT)")" = "$(TFLITE_ROOT)" || \
+		{ echo "LITERT_ROOT changed: use a fresh BUILDDIR or run make clean first." >&2; exit 1; }
+endif
+
+firmware: $(LIBEDGETPU_FW_OUTPUT)
+
+$(LIBEDGETPU_FW_OUTPUT): $(LIBEDGETPU_FW_SRCS)
 	@mkdir -p $(dir $(LIBEDGETPU_FW_OUTPUT))
 	@echo "namespace {" > $(LIBEDGETPU_FW_OUTPUT)
 	@for FILE in $(LIBEDGETPU_FW_SRCS); do \
@@ -180,6 +211,8 @@ firmware:
 	done
 	@echo "} // namespace" >> $(LIBEDGETPU_FW_OUTPUT)
 
+LIBEDGETPU_OBJS := $(LIBEDGETPU_COBJS) $(LIBEDGETPU_CCOBJS) $(LIBEDGETPU_MAX_CCOBJS) $(LIBEDGETPU_STD_CCOBJS)
+$(LIBEDGETPU_OBJS): $(LITERT_SCHEMA_HEADER) | firmware $(LIBEDGETPU_FLATC_OBJS) $(LITERT_CHECK)
 
 $(LIBEDGETPU_COBJS) : $(BUILDDIR)/%.o: %.c
 	@$(MKDIR)
@@ -204,11 +237,13 @@ $(LIBEDGETPU_STD_CCOBJS) : $(BUILDDIR)/%-throttled.o: %.cc
 libedgetpu: | firmware $(LIBEDGETPU_FLATC_OBJS) $(LIBEDGETPU_COBJS) $(LIBEDGETPU_CCOBJS) $(LIBEDGETPU_MAX_CCOBJS)
 	@mkdir -p $(BUILDDIR)/direct/k8
 	@echo "Building libedgetpu.so"
-	@$(CXX) $(LIBEDGETPU_CCFLAGS) $(LIBEDGETPU_LDFLAGS) $(LIBEDGETPU_COBJS) $(LIBEDGETPU_CCOBJS) $(LIBEDGETPU_MAX_CCOBJS) -o $(BUILDDIR)/direct/k8/libedgetpu.so.1.0
+	@$(CXX) $(LIBEDGETPU_CCFLAGS) $(LIBEDGETPU_COBJS) $(LIBEDGETPU_CCOBJS) $(LIBEDGETPU_MAX_CCOBJS) $(LIBEDGETPU_LDFLAGS) -o $(BUILDDIR)/direct/k8/libedgetpu.so.1.0
 	@ln -sf $(BUILDDIR)/direct/k8/libedgetpu.so.1.0 $(BUILDDIR)/direct/k8/libedgetpu.so.1
 
 libedgetpu-throttled: | firmware $(LIBEDGETPU_FLATC_OBJS) $(LIBEDGETPU_COBJS) $(LIBEDGETPU_CCOBJS) $(LIBEDGETPU_STD_CCOBJS)
 	@mkdir -p $(BUILDDIR)/throttled/k8
 	@echo "Building throttled libedgetpu.so"
-	@$(CXX) $(LIBEDGETPU_CCFLAGS) $(LIBEDGETPU_LDFLAGS) $(LIBEDGETPU_COBJS) $(LIBEDGETPU_CCOBJS) $(LIBEDGETPU_STD_CCOBJS) -o $(BUILDDIR)/throttled/k8/libedgetpu.so.1.0
+	@$(CXX) $(LIBEDGETPU_CCFLAGS) $(LIBEDGETPU_COBJS) $(LIBEDGETPU_CCOBJS) $(LIBEDGETPU_STD_CCOBJS) $(LIBEDGETPU_LDFLAGS) -o $(BUILDDIR)/throttled/k8/libedgetpu.so.1.0
 	@ln -sf $(BUILDDIR)/throttled/k8/libedgetpu.so.1.0 $(BUILDDIR)/throttled/k8/libedgetpu.so.1
+
+-include $(LIBEDGETPU_OBJS:.o=.d)
