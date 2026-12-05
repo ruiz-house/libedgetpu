@@ -6,6 +6,11 @@ This software is distributed in the binary form at [coral.ai/software](https://c
 
 ## Building
 
+For an Ubuntu 26.04 amd64 build against the LiteRT 2.4.1 API, use the
+[pinned-source Makefile recipe](makefile_build/README.md#ubuntu-2604-and-litert-241).
+It fetches a temporary checkout from the preserved LiteRT fork, generates headers in the
+build directory, and builds libedgetpu without building a Python wheel.
+
 There are three ways to build libedgetpu:
 
 * Docker + Bazel: Compatible with Linux, MacOS and Windows (via Dockerfile.windows and build.bat), this method ensures a known-good build enviroment and pulls all external depedencies needed.
